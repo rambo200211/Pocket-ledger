@@ -3,10 +3,10 @@ import { Alert, Pressable, ScrollView, Text, View } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import Calendar from './Calendar';
 import { deleteEntry, deleteTransfer } from './database';
-import { money, paymentLabels, type Routes } from './model';
+import { money, type Routes } from './model';
 
 export default function Transaction({ navigation, route }: NativeStackScreenProps<Routes, 'Transaction'>) {
-  const { entry } = route.params;
+  const { entry, paymentLabel, destinationLabel } = route.params;
   const busy = useRef(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
@@ -44,8 +44,9 @@ export default function Transaction({ navigation, route }: NativeStackScreenProp
         {money(entry.amount)}
       </Text>
       {transfer
-        ? <Text className="font-semibold">{paymentLabels[entry.payment_type]} → {paymentLabels[entry.to_payment_type]}</Text>
-        : <Text className="font-semibold">{entry.category}</Text>}
+        ? <Text className="font-semibold">{paymentLabel} → {destinationLabel}</Text>
+        : <><Text className="font-semibold">{entry.category}</Text>
+            <Text className="text-stone-600">{paymentLabel}</Text></>}
       {!!entry.note && <Text className="text-stone-600">{entry.note}</Text>}
     </View>
     <Calendar date={entry.date} compact/>
