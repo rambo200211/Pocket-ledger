@@ -4,7 +4,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import dayjs from 'dayjs';
 import Calendar from './Calendar';
 import { addLoan, addLoanRepayment, readLoans } from './database';
-import { categories, formatEntryDate, Loan, LoanDirection, LoanMethod, money, paymentLabels, PaymentType } from './model';
+import { categories, defaultPaymentOptions, formatEntryDate, Loan, LoanDirection, LoanMethod, money, PaymentType } from './model';
 import { LoadState } from './components';
 import { useLedger } from './useLedger';
 
@@ -30,7 +30,7 @@ export default function Loans() {
   const [category, setCategory] = useState(categories.expense[0]);
   const [person, setPerson] = useState('');
   const [principal, setPrincipal] = useState('');
-  const [paymentType, setPaymentType] = useState<PaymentType>('pocket');
+  const [paymentType, setPaymentType] = useState<Loan['payment_type']>('pocket');
   const [date, setDate] = useState(() => dayjs().format('YYYY-MM-DDTHH:mm'));
   const [note, setNote] = useState('');
   const [formError, setFormError] = useState('');
@@ -41,6 +41,9 @@ export default function Loans() {
   const [repaymentError, setRepaymentError] = useState('');
   const [repaymentMessage, setRepaymentMessage] = useState('');
   const [repaying, setRepaying] = useState(false);
+  const paymentOptions = ledger.data?.paymentOptions ?? defaultPaymentOptions;
+  const paymentLabels = new Map(paymentOptions.map(({ id, label }) => [id, label]));
+  const paymentLabel = (id: PaymentType) => paymentLabels.get(id) ?? id;
 
   useFocusEffect(useCallback(() => {
     let active = true;
@@ -57,10 +60,7 @@ export default function Loans() {
 
   const selectedLoan = loans.find(loan => loan.id === selectedId);
   const availableBalance = ledger.data?.balances[paymentType] ?? 0;
-  const paymentTypes = ledger.data?.paymentTypes ?? [
-    {id: 'pocket', label: 'Pocket money'}, {id: 'account', label: 'Account'}
-  ];
-  const expenseCategories = ledger.data?.categoryOptions?.expense ?? categories.expense;
+  const expenseCategories = categories.expense;
   const principalValue = Number(principal.trim().replace(',', '.'));
   const insufficientFunds = direction === 'lent' && Boolean(ledger.data) &&
     Number.isFinite(principalValue) && principalValue > 0 &&
@@ -112,7 +112,7 @@ export default function Loans() {
     }
     if (!person.trim()) { setFormError('Enter the person or lender name.'); return; }
     if (insufficientFunds) {
-      setFormError(`Not enough money in ${paymentLabels[paymentType]} to lend this amount.`);
+      setFormError(`Not enough money in ${paymentLabel(paymentType)} to lend this amount.`);
       return;
     }
     setSaving(true);
@@ -143,12 +143,10 @@ export default function Loans() {
     setRepaymentError('');
     setRepaymentMessage('');
     try {
-      const result = await addLoanRepayment(selectedLoan.id, value, repaymentNote, repaymentDate);
+      await addLoanRepayment(selectedLoan.id, value, repaymentNote, repaymentDate);
       setRepayment('');
       setRepaymentNote('');
-      setRepaymentMessage(result.excessAmount > 0
-        ? `${money(result.excessAmount)} excess was added as a new ${result.convertedDirection} loan with ${selectedLoan.person}.`
-        : 'Repayment recorded.');
+      setRepaymentMessage('Repayment recorded.');
       const updated = await readLoans();
       setLoans(updated);
       ledger.retry();
@@ -189,7 +187,7 @@ export default function Loans() {
         <Text className="mb-1 text-2xl font-bold text-stone-900">Borrowed and lent</Text>
         <Text className="mb-4 text-stone-600">Track repayments and what is still owed.</Text>
         <View className="mb-2 flex-row flex-wrap gap-3">
-          {paymentTypes.map(type => <View key={type.id} className="min-w-[45%] flex-1 rounded-2xl bg-white p-4">
+          {paymentOptions.map(type => <View key={type.id} className="min-w-[45%] flex-1 rounded-2xl bg-white p-4">
             <Text className="text-stone-600">{type.label}</Text>
             <Text className="mt-1 font-bold">{money(ledger.data?.balances[type.id] ?? 0)}</Text>
           </View>)}
@@ -215,7 +213,7 @@ export default function Loans() {
               <Text className="mt-1 text-sm text-stone-600">
                 {item.direction === 'borrowed'
                   ? item.method === 'credit' ? 'Bought on credit' : 'Borrowed'
-                  : 'Lent'} · {item.category ? `${item.category} · ` : ''}{paymentLabels[item.payment_type]}
+                  : 'Lent'} · {item.category ? `${item.category} · ` : ''}{paymentLabel(item.payment_type)}
               </Text>
               <Text className="mt-1 text-xs text-stone-500">{formatEntryDate(item.date)}</Text>
             </View>
@@ -261,17 +259,17 @@ export default function Loans() {
           <Text className="font-semibold">{direction === 'borrowed'
             ? method === 'credit' ? 'Repay from' : 'Received into'
             : 'Paid from'}</Text>
-          <View className="flex-row flex-wrap gap-2">{paymentTypes.map(type =>
+          <View className="flex-row flex-wrap gap-2">{paymentOptions.map(type =>
             <Choice key={type.id} label={type.label} selected={paymentType === type.id}
               onPress={() => setPaymentType(type.id)}/>)}</View>
           {direction === 'lent' && <Text className="text-stone-600">
             {ledger.data
-              ? `Available in ${paymentLabels[paymentType]}: ${money(availableBalance)}`
+              ? `Available in ${paymentLabel(paymentType)}: ${money(availableBalance)}`
               : ledger.failed ? 'Couldn’t load the available balance; saving will still verify it.'
                 : 'Checking available balance…'}
           </Text>}
           {insufficientFunds && <Text accessibilityRole="alert" className="text-rose-800">
-            Not enough money in {paymentLabels[paymentType]} to lend this amount.
+            Not enough money in {paymentLabel(paymentType)} to lend this amount.
           </Text>}
           {direction === 'borrowed' && method === 'credit' && <>
             <Text className="font-semibold">Expense category</Text>
@@ -314,7 +312,7 @@ export default function Loans() {
             <View className="rounded-2xl bg-white p-4">
               <Text className="text-stone-600">
                 {selectedLoan.method === 'credit' ? `Credit purchase · ${selectedLoan.category}` : 'Original amount'}
-                {' · '}{paymentLabels[selectedLoan.payment_type]}
+                {' · '}{paymentLabel(selectedLoan.payment_type)}
               </Text>
               <Text className="mt-1 text-xl font-bold">{money(selectedLoan.amount)}</Text>
               <Text className="mt-3 text-stone-600">Repaid</Text>

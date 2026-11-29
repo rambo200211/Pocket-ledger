@@ -14,12 +14,12 @@ export default function Calendar({ date, onChange, compact = false, minDate, min
   const [timeOpen, setTimeOpen] = useState(false);
   const [hour, setHour] = useState('');
   const [minute, setMinute] = useState('');
+  const dayKey = date.slice(0, 10);
   const validTime = /^\d{1,2}$/.test(hour) && Number(hour) < 24 &&
     /^\d{1,2}$/.test(minute) && Number(minute) < 60;
   const beforeMinimumTime = Boolean(minDateTime && minDateTime.length > 10 &&
     dayKey === minDateTime.slice(0, 10) && validTime &&
     `${dayKey}T${hour.padStart(2, '0')}:${minute.padStart(2, '0')}` < minDateTime);
-  const dayKey = date.slice(0, 10);
   const hasTime = date.length > 10;
   const today = dayjs().format('YYYY-MM-DD');
   const weekdays = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];

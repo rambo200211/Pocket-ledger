@@ -2,7 +2,7 @@ import * as SQLite from 'expo-sqlite';
 import * as SecureStore from 'expo-secure-store';
 import { getRandomBytesAsync } from 'expo-crypto';
 import dayjs from 'dayjs';
-import { categories, entryDateTimeFormat, Entry, Kind, Ledger, Loan, LoanDirection, LoanMethod, LoanRepayment, Month, PaymentType } from './model';
+import { categories, entryDateTimeFormat, Entry, Kind, Ledger, Loan, LoanDirection, LoanMethod, LoanRepayment, Month, PaymentOption, PaymentType } from './model';
 
 let connection: SQLite.SQLiteDatabase | undefined;
 let pending = Promise.resolve();
@@ -28,6 +28,7 @@ async function database() {
       if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('Invalid storage key');
       await db.execAsync(`PRAGMA key = "x'${key}'"`);
     }
+    await db.execAsync('PRAGMA foreign_keys = ON');
     await db.withTransactionAsync(async () => {
       await db.execAsync(`
         CREATE TABLE IF NOT EXISTS transactions (
@@ -51,6 +52,7 @@ async function database() {
           category TEXT,
           person TEXT NOT NULL, amount REAL NOT NULL CHECK(amount > 0),
           payment_type TEXT NOT NULL CHECK(payment_type IN ('pocket','account')),
+          custom_payment_type TEXT,
           date TEXT NOT NULL, note TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS loans_by_date ON loans(date, id);
@@ -71,6 +73,39 @@ async function database() {
         await db.execAsync(`ALTER TABLE transactions ADD COLUMN payment_type TEXT NOT NULL
           DEFAULT 'pocket' CHECK(payment_type IN ('pocket','account'))`);
       }
+      const paymentTable = await db.getFirstAsync(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'payment_types'");
+      if (!paymentTable) {
+        await db.execAsync(`
+          CREATE TABLE payment_types (id TEXT PRIMARY KEY NOT NULL, label TEXT NOT NULL);
+          INSERT INTO payment_types(id, label) VALUES ('pocket', 'Pocket money'), ('account', 'Account');
+
+          CREATE TABLE transactions_next (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, amount REAL NOT NULL CHECK(amount > 0),
+            type TEXT NOT NULL CHECK(type IN ('income','expense')), category TEXT NOT NULL,
+            date TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+            payment_type TEXT NOT NULL DEFAULT 'pocket' REFERENCES payment_types(id)
+          );
+          INSERT INTO transactions_next(id, amount, type, category, date, note, payment_type)
+            SELECT id, amount, type, category, date, note, payment_type FROM transactions;
+          DROP TABLE transactions;
+          ALTER TABLE transactions_next RENAME TO transactions;
+          CREATE INDEX entries_by_date ON transactions(date, id);
+
+          CREATE TABLE transfers_next (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, amount REAL NOT NULL CHECK(amount > 0),
+            from_payment_type TEXT NOT NULL REFERENCES payment_types(id),
+            to_payment_type TEXT NOT NULL REFERENCES payment_types(id),
+            date TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+            CHECK(from_payment_type != to_payment_type)
+          );
+          INSERT INTO transfers_next(id, amount, from_payment_type, to_payment_type, date, note)
+            SELECT id, amount, from_payment_type, to_payment_type, date, note FROM transfers;
+          DROP TABLE transfers;
+          ALTER TABLE transfers_next RENAME TO transfers;
+          CREATE INDEX transfers_by_date ON transfers(date, id);
+        `);
+      }
       const summaryColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(monthly_summary)');
       if (!summaryColumns.some(column => column.name === 'loan_net')) {
         await db.execAsync('ALTER TABLE monthly_summary ADD COLUMN loan_net REAL NOT NULL DEFAULT 0');
@@ -84,6 +119,9 @@ async function database() {
       }
       if (!loanColumns.some(column => column.name === 'category')) {
         await db.execAsync('ALTER TABLE loans ADD COLUMN category TEXT');
+      }
+      if (!loanColumns.some(column => column.name === 'custom_payment_type')) {
+        await db.execAsync('ALTER TABLE loans ADD COLUMN custom_payment_type TEXT');
       }
     });
     connection = db;
@@ -124,6 +162,22 @@ async function summarize(db: SQLite.SQLiteDatabase, month: string, opening: numb
     closing_balance: (Math.round(opening*100)+income-expense+loanNet)/100};
 }
 
+export function addPaymentType(name: string): Promise<PaymentOption> {
+  return serialized(async () => {
+    const label = name.trim().replace(/\s+/g, ' ');
+    if (!label || label.length > 40) throw new Error('Enter a payment type name up to 40 characters.');
+    const normalized = label.toLowerCase();
+    const id: PaymentType = `custom-${normalized}`;
+    const db = await database();
+    const existing = await db.getAllAsync<PaymentOption>('SELECT id, label FROM payment_types');
+    if (existing.some(option => option.label.toLowerCase() === normalized)) {
+      throw new Error('A payment type with that name already exists.');
+    }
+    await db.runAsync('INSERT INTO payment_types(id, label) VALUES (?, ?)', id, label);
+    return { id, label };
+  });
+}
+
 export function readLedger(selectedMonth?: string): Promise<Ledger> {
   return serialized(async () => {
     const db = await database();
@@ -151,7 +205,8 @@ export function readLedger(selectedMonth?: string): Promise<Ledger> {
       }
       const transactionMonth = selectedMonth || key;
       const start = transactionMonth + '-01';
-      const balances = { pocket: 0, account: 0 };
+      const paymentOptions = await db.getAllAsync<PaymentOption>('SELECT id, label FROM payment_types ORDER BY rowid');
+      const balances: Ledger['balances'] = {};
       const paymentTotals = await db.getAllAsync<{ payment_type: PaymentType; cents: number }>(`
         SELECT payment_type, SUM(cents) AS cents FROM (
           SELECT payment_type, CASE WHEN type = 'income' THEN 1 ELSE -1 END *
@@ -164,11 +219,13 @@ export function readLedger(selectedMonth?: string): Promise<Ledger> {
           SELECT to_payment_type AS payment_type, CAST(ROUND(amount * 100) AS INTEGER) AS cents
           FROM transfers WHERE date < ?
           UNION ALL
-          SELECT payment_type, CASE WHEN direction = 'borrowed' THEN 1 ELSE -1 END *
+          SELECT COALESCE(custom_payment_type, payment_type) AS payment_type,
+            CASE WHEN direction = 'borrowed' THEN 1 ELSE -1 END *
             CAST(ROUND(amount * 100) AS INTEGER) AS cents
           FROM loans WHERE method = 'cash' AND date < ?
           UNION ALL
-          SELECT loans.payment_type, CASE WHEN loans.direction = 'borrowed' THEN -1 ELSE 1 END *
+          SELECT COALESCE(loans.custom_payment_type, loans.payment_type) AS payment_type,
+            CASE WHEN loans.direction = 'borrowed' THEN -1 ELSE 1 END *
             CAST(ROUND(loan_repayments.amount * 100) AS INTEGER) AS cents
           FROM loan_repayments JOIN loans ON loans.id = loan_repayments.loan_id
           WHERE loan_repayments.date < ?
@@ -197,7 +254,7 @@ export function readLedger(selectedMonth?: string): Promise<Ledger> {
         payment_type: transfer.from_payment_type,
         to_payment_type: transfer.to_payment_type
       }))).sort((a, b) => b.date.localeCompare(a.date) || Math.abs(b.id) - Math.abs(a.id));
-      ledger = { month: await summarize(db,key,opening), balances,
+      ledger = { month: await summarize(db,key,opening), balances, paymentOptions,
         history: await db.getAllAsync<Month>('SELECT * FROM monthly_summary WHERE month_key < ? ORDER BY month_key DESC',key),
         recent };
     });
@@ -207,10 +264,11 @@ export function readLedger(selectedMonth?: string): Promise<Ledger> {
 
 export function addEntry(type: Kind, category: string, input: string, note: string, date = dayjs().format(entryDateTimeFormat), paymentType: PaymentType = 'pocket') {
   return serialized(async () => {
-    if (!/^\d{1,10}(\.\d{1,2})?$/.test(input) || Number(input)<=0 || !categories[type].includes(category))
+    if (!/^\d{1,10}(\.\d{1,2})?$/.test(input) || Number(input)<=0 || !validEntryCategory(type, category))
       throw new Error('Invalid transaction');
     const db = await database();
     await db.withTransactionAsync(async () => {
+      if (type === 'expense') await assertAvailableFunds(db, paymentType, Number(input));
       await db.runAsync('INSERT INTO transactions(amount,type,category,date,note,payment_type) VALUES(?,?,?,?,?,?)',
         Number(input),type,category,date,note.trim(),paymentType);
       await db.runAsync('DELETE FROM monthly_summary WHERE month_key >= ?',date.slice(0,7));
@@ -218,23 +276,29 @@ export function addEntry(type: Kind, category: string, input: string, note: stri
   });
 }
 
+function validEntryCategory(type: Kind, category: string) {
+  return categories[type].includes(category) ||
+    (category.length > 0 && category.length <= 50 && category === category.trim());
+}
+
 function validTransfer(from: PaymentType, to: PaymentType, input: string) {
   return /^\d{1,10}(\.\d{1,2})?$/.test(input) && Number(input) > 0 &&
-    (from === 'pocket' || from === 'account') && (to === 'pocket' || to === 'account') && from !== to;
+    from !== to;
 }
 
 async function assertAvailableFunds(
   db: SQLite.SQLiteDatabase,
   from: PaymentType,
   amount: number,
-  excludingTransferId?: number
+  excludingTransferId?: number,
+  excludingTransactionId?: number
 ) {
   const cutoff = dayjs().add(1, 'month').startOf('month').format('YYYY-MM-DD');
   const balance = await db.getFirstAsync<{ cents: number }>(`
     SELECT COALESCE(SUM(cents), 0) AS cents FROM (
       SELECT CASE WHEN type = 'income' THEN 1 ELSE -1 END *
         CAST(ROUND(amount * 100) AS INTEGER) AS cents
-      FROM transactions WHERE payment_type = ? AND date < ?
+      FROM transactions WHERE payment_type = ? AND date < ? AND id != COALESCE(?, -1)
       UNION ALL
       SELECT -CAST(ROUND(amount * 100) AS INTEGER) AS cents
       FROM transfers WHERE from_payment_type = ? AND date < ? AND id != COALESCE(?, -1)
@@ -244,18 +308,21 @@ async function assertAvailableFunds(
       UNION ALL
       SELECT CASE WHEN direction = 'borrowed' THEN 1 ELSE -1 END *
         CAST(ROUND(amount * 100) AS INTEGER) AS cents
-      FROM loans WHERE method = 'cash' AND payment_type = ? AND date < ?
+      FROM loans WHERE method = 'cash' AND COALESCE(custom_payment_type, payment_type) = ? AND date < ?
       UNION ALL
       SELECT CASE WHEN loans.direction = 'borrowed' THEN -1 ELSE 1 END *
         CAST(ROUND(loan_repayments.amount * 100) AS INTEGER) AS cents
       FROM loan_repayments JOIN loans ON loans.id = loan_repayments.loan_id
-      WHERE loans.payment_type = ? AND loan_repayments.date < ?
+      WHERE COALESCE(loans.custom_payment_type, loans.payment_type) = ?
+        AND loan_repayments.date < ?
     )`,
-    from, cutoff, from, cutoff, excludingTransferId ?? null,
+    from, cutoff, excludingTransactionId ?? null,
+    from, cutoff, excludingTransferId ?? null,
     from, cutoff, excludingTransferId ?? null,
     from, cutoff, from, cutoff);
   if ((balance?.cents ?? 0) < Math.round(amount * 100)) {
-    throw new Error(`Insufficient balance in ${from === 'pocket' ? 'Pocket money' : 'Account'}.`);
+    const payment = await db.getFirstAsync<{label: string}>('SELECT label FROM payment_types WHERE id = ?', from);
+    throw new Error(`Insufficient balance in ${payment?.label ?? from}.`);
   }
 }
 
@@ -286,11 +353,14 @@ function changeEntry(id: number, change: (db: SQLite.SQLiteDatabase) => Promise<
 }
 
 export async function updateEntry(id: number, type: Kind, category: string, input: string, note: string, date: string, paymentType: PaymentType) {
-  if (!/^\d{1,10}(\.\d{1,2})?$/.test(input) || Number(input)<=0 || !categories[type].includes(category))
+  if (!/^\d{1,10}(\.\d{1,2})?$/.test(input) || Number(input)<=0 || !validEntryCategory(type, category))
     throw new Error('Invalid transaction');
-  await changeEntry(id, db => db.runAsync(
-    'UPDATE transactions SET amount = ?, type = ?, category = ?, note = ?, date = ?, payment_type = ? WHERE id = ?',
-    Number(input),type,category,note.trim(),date,paymentType,id), date);
+  await changeEntry(id, async db => {
+    if (type === 'expense') await assertAvailableFunds(db, paymentType, Number(input), undefined, id);
+    return db.runAsync(
+      'UPDATE transactions SET amount = ?, type = ?, category = ?, note = ?, date = ?, payment_type = ? WHERE id = ?',
+      Number(input),type,category,note.trim(),date,paymentType,id);
+  }, date);
 }
 
 export async function updateTransfer(id: number, input: string, from: PaymentType, to: PaymentType, note: string, date: string) {
@@ -329,10 +399,12 @@ export function readLoans(): Promise<Loan[]> {
     const loans = await db.getAllAsync<{
       id: number; direction: LoanDirection; method: LoanMethod; category: string | null;
       person: string; amount: number;
-      payment_type: PaymentType; date: string; note: string;
+      payment_type: Loan['payment_type']; date: string; note: string;
       repaid_cents: number | null;
     }>(`
-      SELECT loans.*,
+      SELECT loans.id, loans.direction, loans.method, loans.category, loans.person, loans.amount,
+        COALESCE(loans.custom_payment_type, loans.payment_type) AS payment_type,
+        loans.date, loans.note,
         COALESCE(SUM(CAST(ROUND(loan_repayments.amount * 100) AS INTEGER)), 0) AS repaid_cents
       FROM loans LEFT JOIN loan_repayments ON loan_repayments.loan_id = loans.id
       GROUP BY loans.id ORDER BY loans.date DESC, loans.id DESC`);
@@ -364,16 +436,21 @@ export function addLoan(
     const name = person.trim();
     if (!/^\d{1,10}(\.\d{1,2})?$/.test(input) || Number(input) <= 0 ||
       !name || name.length > 100 || !['borrowed', 'lent'].includes(direction) ||
-      !['pocket', 'account'].includes(paymentType) ||
       !['cash', 'credit'].includes(method) ||
       (method === 'credit' && (direction !== 'borrowed' || !category || !categories.expense.includes(category))) ||
       (method === 'cash' && category !== null)) throw new Error('Invalid loan');
     const db = await database();
     await db.withTransactionAsync(async () => {
+      const paymentOption = await db.getFirstAsync<{ id: PaymentType }>(
+        'SELECT id FROM payment_types WHERE id = ?', paymentType);
+      if (!paymentOption) throw new Error('Invalid loan');
       if (direction === 'lent') await assertAvailableFunds(db, paymentType, Number(input));
       await db.runAsync(
-        'INSERT INTO loans(direction,method,category,person,amount,payment_type,date,note) VALUES(?,?,?,?,?,?,?,?)',
-        direction, method, category, name, Number(input), paymentType, date, note.trim());
+        `INSERT INTO loans(direction,method,category,person,amount,payment_type,custom_payment_type,date,note)
+         VALUES(?,?,?,?,?,?,?,?,?)`,
+        direction, method, category, name, Number(input),
+        paymentType === 'account' ? 'account' : 'pocket',
+        paymentType.startsWith('custom-') ? paymentType : null, date, note.trim());
       await db.runAsync('DELETE FROM monthly_summary WHERE month_key >= ?', date.slice(0, 7));
     });
   });
@@ -386,7 +463,7 @@ export function addLoanRepayment(loanId: number, input: string, note: string, da
     const db = await database();
     await db.withTransactionAsync(async () => {
       const loan = await db.getFirstAsync<{direction: LoanDirection; amount: number; payment_type: PaymentType}>(
-        'SELECT direction, amount, payment_type FROM loans WHERE id = ?', loanId);
+        'SELECT direction, amount, COALESCE(custom_payment_type, payment_type) AS payment_type FROM loans WHERE id = ?', loanId);
       if (!loan) throw new Error('Loan no longer exists.');
       const paid = await db.getFirstAsync<{cents: number}>(
         'SELECT COALESCE(SUM(CAST(ROUND(amount * 100) AS INTEGER)), 0) AS cents FROM loan_repayments WHERE loan_id = ?',

@@ -4,7 +4,7 @@ import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import dayjs from 'dayjs';
 import { useLedger } from './useLedger';
-import { formatEntryDate, money, paymentLabels, Routes } from './model';
+import { amount, formatEntryDate, PaymentType, Routes } from './model';
 import { LoadState } from './components';
 
 export default function Home() {
@@ -21,6 +21,10 @@ export default function Home() {
   const months = [data.month,...data.history];
   const m = months.find(month => month.month_key === selectedMonth) ?? data.month;
   const currentBalance = data.month.closing_balance;
+  const balanceOptions = [...data.paymentOptions].sort((a,b) =>
+    Number(b.id === 'account') - Number(a.id === 'account'));
+  const paymentLabels = new Map(data.paymentOptions.map(({id,label}) => [id,label]));
+  const paymentLabel = (id: PaymentType) => paymentLabels.get(id) ?? id;
   return <View className="flex-1 bg-stone-50">
     <Modal transparent visible={monthPickerOpen} animationType="fade" onRequestClose={() => setMonthPickerOpen(false)}>
       <View className="flex-1 justify-center bg-black/40 p-6">
@@ -51,35 +55,38 @@ export default function Home() {
         </Pressable>
         <View className="rounded-3xl bg-teal-950 p-6">
           <Text className="text-teal-100">Current balance</Text>
-          <Text className={`my-3 text-4xl font-bold ${currentBalance < 0 ? 'text-red-300' : currentBalance > 0 ? 'text-green-300' : 'text-white'}`}>
-            {money(currentBalance)}
-          </Text>
-          <Text className="text-teal-100">Carried forward  {money(data.month.opening_balance)}</Text>
+          <View className="my-3 flex-row items-end">
+            <Text className="mb-0 mr-2 text-4xl font-bold text-teal-300">Rs.</Text>
+            <Text className={`text-5xl font-bold ${currentBalance < 0 ? 'text-red-300' : currentBalance > 0 ? 'text-green-300' : 'text-white'}`}>
+              {amount(currentBalance)}
+            </Text>
+          </View>
+          <Text className="text-teal-100">Carried forward  {amount(data.month.opening_balance)}</Text>
           <View className="mt-4 gap-2 border-t border-teal-800 pt-3">
-            <View className="flex-row flex-wrap justify-between gap-x-2">
-              <Text className="text-sm text-teal-100">Account balance</Text>
-              <Text className="text-sm font-semibold text-white">{money(data.balances.account)}</Text>
-            </View>
-            <View className="flex-row flex-wrap justify-between gap-x-2">
-              <Text className="text-sm text-teal-100">Pocket money</Text>
-              <Text className="text-sm font-semibold text-white">{money(data.balances.pocket)}</Text>
-            </View>
+            {balanceOptions.map(({id,label}) =>
+              <View key={id} className="flex-row flex-wrap justify-between gap-x-2">
+                <Text className="text-sm text-teal-100">{id === 'account' ? 'Account balance' : label}</Text>
+                <Text className="text-sm font-semibold text-white">{amount(data.balances[id] ?? 0)}</Text>
+              </View>)}
           </View>
         </View>
         <View className="my-4 flex-row gap-3">
-          <View className="flex-1 rounded-2xl bg-emerald-50 p-4"><Text>Income</Text><Text className="mt-1 font-bold text-emerald-800">{money(m.total_income)}</Text></View>
-          <View className="flex-1 rounded-2xl bg-rose-50 p-4"><Text>Expenses</Text><Text className="mt-1 font-bold text-rose-800">{money(m.total_expense)}</Text></View>
+          <View className="flex-1 rounded-2xl bg-emerald-50 p-4"><Text>Income</Text><Text className="mt-1 font-bold text-emerald-800">{amount(m.total_income)}</Text></View>
+          <View className="flex-1 rounded-2xl bg-rose-50 p-4"><Text>Expenses</Text><Text className="mt-1 font-bold text-rose-800">{amount(m.total_expense)}</Text></View>
         </View>
         <Text className="mb-3 mt-2 text-xl font-bold">Transactions</Text>
       </>}
       ListEmptyComponent={<Text className="rounded-2xl bg-white p-5 text-stone-600">{monthLoading ? 'Loading transactions…' : 'No transactions this month.'}</Text>}
-      renderItem={({item})=><Pressable accessibilityRole="button" onPress={()=>nav.navigate('Transaction',{entry:item})} className="mb-2 flex-row items-center justify-between rounded-2xl bg-white p-4">
+      renderItem={({item})=><Pressable accessibilityRole="button" onPress={()=>nav.navigate('Transaction',{
+        entry:item, paymentLabel:paymentLabel(item.payment_type),
+        destinationLabel:item.type==='transfer' ? paymentLabel(item.to_payment_type) : undefined
+      })} className="mb-2 flex-row items-center justify-between rounded-2xl bg-white p-4">
         <View className="mr-3 flex-1"><Text className="font-bold">{item.type==='transfer'
-            ? `${paymentLabels[item.payment_type]} → ${paymentLabels[item.to_payment_type]}`
+            ? `${paymentLabel(item.payment_type)} → ${paymentLabel(item.to_payment_type)}`
             : item.category}</Text>
           <Text className="text-xs text-stone-600">{formatEntryDate(item.date)}</Text></View>
         <Text className={item.type==='transfer'?'font-bold text-teal-800':item.type==='income'?'font-bold text-emerald-700':'font-bold text-rose-700'}>
-          {item.type==='income'?'+':item.type==='expense'?'−':''}{money(item.amount)}</Text>
+            {item.type==='income'?'+':item.type==='expense'?'−':''}{amount(item.amount)}</Text>
       </Pressable>}/>
     <Pressable accessibilityRole="button" accessibilityLabel="Add transaction" onPress={()=>nav.navigate('Add')}
       className="absolute bottom-5 right-5 h-16 w-16 items-center justify-center rounded-full bg-teal-800">
