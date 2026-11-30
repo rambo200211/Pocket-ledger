@@ -4,8 +4,12 @@ import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import dayjs from 'dayjs';
 import { useLedger } from './useLedger';
-import { amount, formatEntryDate, PaymentType, Routes } from './model';
+import { amount, Entry, PaymentType, Routes } from './model';
 import { LoadState } from './components';
+
+type HomeListRow =
+  | { kind: 'day'; date: string; incomeCents: number; expenseCents: number }
+  | { kind: 'entry'; entry: Entry };
 
 export default function Home() {
   const nav = useNavigation<NativeStackNavigationProp<Routes>>();
@@ -25,6 +29,18 @@ export default function Home() {
     Number(b.id === 'account') - Number(a.id === 'account'));
   const paymentLabels = new Map(data.paymentOptions.map(({id,label}) => [id,label]));
   const paymentLabel = (id: PaymentType) => paymentLabels.get(id) ?? id;
+  const rows: HomeListRow[] = [];
+  let dayRow: Extract<HomeListRow, { kind: 'day' }> | undefined;
+  for (const entry of monthLoading || missingMonth ? [] : data.recent) {
+    const date = entry.date.slice(0, 10);
+    if (!dayRow || dayRow.date !== date) {
+      dayRow = { kind: 'day', date, incomeCents: 0, expenseCents: 0 };
+      rows.push(dayRow);
+    }
+    if (entry.type === 'income') dayRow.incomeCents += Math.round(entry.amount * 100);
+    if (entry.type === 'expense') dayRow.expenseCents += Math.round(entry.amount * 100);
+    rows.push({ kind: 'entry', entry });
+  }
   return <View className="flex-1 bg-stone-50">
     <Modal transparent visible={monthPickerOpen} animationType="fade" onRequestClose={() => setMonthPickerOpen(false)}>
       <View className="flex-1 justify-center bg-black/40 p-6">
@@ -46,7 +62,8 @@ export default function Home() {
         </View>
       </View>
     </Modal>
-    <FlatList data={monthLoading || missingMonth ? [] : data.recent} keyExtractor={e=>String(e.id)} contentContainerStyle={{padding:20,paddingBottom:100}}
+    <FlatList data={rows} keyExtractor={item => item.kind === 'day'
+      ? `day-${item.date}` : `entry-${item.entry.id}`} contentContainerStyle={{padding:20,paddingBottom:100}}
       ListHeaderComponent={<>
         <Pressable accessibilityRole="button" accessibilityHint="Opens the month picker"
           onPress={() => setMonthPickerOpen(true)} className="mb-3 flex-row items-center justify-between rounded-xl bg-white p-4">
@@ -77,17 +94,25 @@ export default function Home() {
         <Text className="mb-3 mt-2 text-xl font-bold">Transactions</Text>
       </>}
       ListEmptyComponent={<Text className="rounded-2xl bg-white p-5 text-stone-600">{monthLoading ? 'Loading transactions…' : 'No transactions this month.'}</Text>}
-      renderItem={({item})=><Pressable accessibilityRole="button" onPress={()=>nav.navigate('Transaction',{
-        entry:item, paymentLabel:paymentLabel(item.payment_type),
-        destinationLabel:item.type==='transfer' ? paymentLabel(item.to_payment_type) : undefined
-      })} className="mb-2 flex-row items-center justify-between rounded-2xl bg-white p-4">
-        <View className="mr-3 flex-1"><Text className="font-bold">{item.type==='transfer'
-            ? `${paymentLabel(item.payment_type)} → ${paymentLabel(item.to_payment_type)}`
-            : item.category}</Text>
-          <Text className="text-xs text-stone-600">{formatEntryDate(item.date)}</Text></View>
-        <Text className={item.type==='transfer'?'font-bold text-teal-800':item.type==='income'?'font-bold text-emerald-700':'font-bold text-rose-700'}>
-            {item.type==='income'?'+':item.type==='expense'?'−':''}{amount(item.amount)}</Text>
-      </Pressable>}/>
+      renderItem={({item}) => item.kind === 'day'
+        ? <View className="mb-2 mt-2 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-xl bg-stone-100 px-3 py-2">
+            <Text className="text-sm font-semibold text-stone-700">{dayjs(item.date).format('D MMM YYYY')}</Text>
+            <View className="flex-row flex-wrap gap-x-3">
+              <Text className="text-xs font-semibold text-emerald-800">Income {amount(item.incomeCents / 100)}</Text>
+              <Text className="text-xs font-semibold text-rose-800">Expenses {amount(item.expenseCents / 100)}</Text>
+            </View>
+          </View>
+        : <Pressable accessibilityRole="button" onPress={() => nav.navigate('Transaction',{
+            entry:item.entry, paymentLabel:paymentLabel(item.entry.payment_type),
+            destinationLabel:item.entry.type==='transfer' ? paymentLabel(item.entry.to_payment_type) : undefined
+          })} className="mb-2 flex-row items-center justify-between rounded-2xl bg-white p-4">
+            <View className="mr-3 flex-1"><Text className="font-bold">{item.entry.type==='transfer'
+                ? `${paymentLabel(item.entry.payment_type)} → ${paymentLabel(item.entry.to_payment_type)}`
+                : item.entry.category}</Text>
+              {!!item.entry.note && <Text className="text-xs text-stone-600">{item.entry.note}</Text>}</View>
+            <Text className={item.entry.type==='transfer'?'font-bold text-teal-800':item.entry.type==='income'?'font-bold text-emerald-700':'font-bold text-rose-700'}>
+                {item.entry.type==='income'?'+':item.entry.type==='expense'?'−':''}{amount(item.entry.amount)}</Text>
+          </Pressable>}/>
     <Pressable accessibilityRole="button" accessibilityLabel="Add transaction" onPress={()=>nav.navigate('Add')}
       className="absolute bottom-5 right-5 h-16 w-16 items-center justify-center rounded-full bg-teal-800">
       <Text className="text-4xl text-white">+</Text></Pressable>

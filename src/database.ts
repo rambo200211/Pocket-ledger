@@ -189,6 +189,7 @@ export function readLedger(selectedMonth?: string): Promise<Ledger> {
       const first = await db.getFirstAsync<{date: string | null}>(`
         SELECT MIN(date) AS date FROM (
           SELECT date FROM transactions
+          UNION ALL SELECT date FROM transfers
           UNION ALL SELECT date FROM loans
           UNION ALL SELECT date FROM loan_repayments
         )`);
