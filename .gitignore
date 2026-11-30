@@ -45,3 +45,6 @@ Thumbs.db
 *.iml
 xcuserdata/
 *.xcuserstate
+
+# Keep the application entry point in Git
+!index.ts
